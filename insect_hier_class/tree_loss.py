@@ -107,15 +107,16 @@ class TreeLoss(nn.Module):
         """
         if sample_counts is None:
             return None
-        
+
+        mode = getattr(config, 'CLASS_WEIGHTING', 'effective')
+        if mode == 'none':
+            print("[TreeLoss] CLASS_WEIGHTING='none': no class weighting in the tree loss.")
+            return None
+
+        from hierarchical_target_generation_utils import raw_class_weight
         weights = {}
         for idx_str, count in sample_counts.items():
-            count = int(count)
-            if count > 0:
-                weight = (1 - beta) / (1 - beta ** count)
-            else:
-                weight = 1.0
-            weights[int(idx_str)] = weight
+            weights[int(idx_str)] = raw_class_weight(count, mode, beta)
         
         # Normalize to mean 1
         mean_weight = sum(weights.values()) / len(weights) if weights else 1.0

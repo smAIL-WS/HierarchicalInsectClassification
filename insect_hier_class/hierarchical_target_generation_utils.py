@@ -87,6 +87,27 @@ def get_5_level_targets(targets, device, dataset, trees, run_folder,
 
 
 
+def raw_class_weight(count, mode=None, beta=None):
+    """
+    Un-normalised class weight for a class with `count` training samples.
+
+    mode: 'effective' -> (1 - beta) / (1 - beta**count)   (Cui et al., 2019)
+          'none'      -> 1   (ablation without class weights)
+    Classes with count <= 0 get weight 1 (normalised later with the others).
+    """
+    mode = mode if mode is not None else getattr(config, 'CLASS_WEIGHTING', 'effective')
+    beta = beta if beta is not None else config.TREE_LOSS_BETA
+    count = int(count)
+    if count <= 0 or mode == 'none':
+        return 1.0
+    if mode == 'effective':
+        denom = 1.0 - (beta ** count)
+        if denom <= 0.0:  # numeric safety if beta ~1 and count large
+            denom = 1e-12
+        return (1.0 - beta) / denom
+    raise ValueError(f"Unknown CLASS_WEIGHTING mode: {mode!r}")
+
+
 def load_ce_class_weights_from_node_counts(node_counts_file, run_folder, device):
     """
     Load effective (class-balanced) weights for all hierarchy levels from node sample counts.
@@ -112,6 +133,11 @@ def load_ce_class_weights_from_node_counts(node_counts_file, run_folder, device)
         print(f"[CE Weights] Warning: Node counts file not found at {node_counts_path}")
         return None
 
+    mode = getattr(config, 'CLASS_WEIGHTING', 'effective')
+    if mode == 'none':
+        print("[CE Weights] CLASS_WEIGHTING='none': uniform class weights in the cross-entropy loss.")
+        return None
+
     ce_class_weights = {}
     beta = config.TREE_LOSS_BETA  # use beta from config (already imported in this module)
 
@@ -132,14 +158,7 @@ def load_ce_class_weights_from_node_counts(node_counts_file, run_folder, device)
         raw_values = []
         for global_idx in range(start_idx, end_idx):
             count = int(node_counts_dict.get(str(global_idx), 0))
-            if count > 0:
-                denom = 1.0 - (beta ** count)
-                if denom <= 0.0:  # numeric safety if beta ~1 and count large
-                    denom = 1e-12
-                w = (1.0 - beta) / denom
-            else:
-                w = 1.0
-            raw_values.append(w)
+            raw_values.append(raw_class_weight(count, mode, beta))
 
         # Step 2: Normalize to mean 1 (keeps loss scale stable across levels)
         mean_w = (sum(raw_values) / len(raw_values)) if raw_values else 1.0
@@ -398,6 +417,34 @@ def compute_hierarchical_ce_loss(
     # Row-normalize per sample over valid levels
     row_sums = W.sum(dim=1, keepdim=True)  # [B, 1]
     W_norm = W / (row_sums + eps)          # if a row has zero valid levels, weights stay ~0
+
+    # ----- Multi-head comparison model (Section 3.3.4, config.CE_NORMALIZATION == 'per_level') -----
+    # Level-weighted cross-entropy: for each level, the mean CE over the images labelled at that
+    # level, each image weighted by the class-balanced weight of its class (Cui et al., 2019);
+    # the levels are combined with the depth weights, renormalised over the levels present in
+    # the batch.
+    if getattr(config, 'CE_NORMALIZATION', 'per_sample') == 'per_level':
+        total, wsum = torch.tensor(0.0, dtype=torch.float32, device=device), 0.0
+        for li, level in enumerate(levels):
+            if level not in logits_dict or level not in targets_dict:
+                continue
+            vm = valid_masks[level]
+            if vm.sum().item() == 0:
+                continue
+            class_w = None
+            if ce_class_weights and (level in ce_class_weights) and (ce_class_weights[level] is not None):
+                class_w = ce_class_weights[level].to(device)
+            lg, tg = logits_dict[level].to(device)[vm].float(), targets_dict[level].to(device)[vm]
+            if class_w is not None:
+                # each image weighted by the weight of its own class
+                ce_s = F.cross_entropy(lg, tg, reduction='none', label_smoothing=label_smoothing)
+                w_s = class_w[tg]
+                ce_l = (w_s * ce_s).sum() / w_s.sum().clamp(min=eps)
+            else:
+                ce_l = F.cross_entropy(lg, tg, reduction='mean', label_smoothing=label_smoothing)
+            total = total + base_depth_weights[li] * ce_l
+            wsum += float(base_depth_weights[li])
+        return total / max(wsum, eps)
 
     # ----- 3) Compute per-level CE (or focal CE) per sample, then weight by W_norm and aggregate -----
     total_weighted_loss = torch.tensor(0.0, dtype=torch.float32, device=device)

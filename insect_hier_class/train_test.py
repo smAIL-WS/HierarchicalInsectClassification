@@ -327,7 +327,12 @@ def train(epoches, net, trainloader, testloader, optimizer, scheduler, lr_adjt,
                     label_smoothing=getattr(config, 'LABEL_SMOOTHING', 0.1)
                 )
 
-                loss = tree_loss_weight * tree_loss_val + hierarchical_ce_loss
+                # Loss composition (ablation switches in config; both True = full hierarchical model)
+                loss = torch.zeros((), dtype=torch.float32, device=device)
+                if getattr(config, 'USE_TREE_LOSS', True):
+                    loss = loss + tree_loss_weight * tree_loss_val
+                if getattr(config, 'USE_CE_LOSS', True):
+                    loss = loss + hierarchical_ce_loss
 
                 # # Print each component and the total loss
                 # print(f"Tree Loss: {tree_loss_val.item():.4f}")
@@ -618,9 +623,19 @@ def train(epoches, net, trainloader, testloader, optimizer, scheduler, lr_adjt,
             run_folder=out_dir
         )
 
-        # Save best model
-        if test_leaf_acc > max_val_acc:
-            max_val_acc = test_leaf_acc
+        # Save best model.
+        # SELECT_ON_VAL (comparison models and ablation, Section 3.3.4): `testloader` holds the
+        # validation split and the score is the L5 validation accuracy under the model's own
+        # decoding (selection.py). Otherwise: leaf accuracy reported by test() on `testloader`.
+        if getattr(config, 'SELECT_ON_VAL', False):
+            from selection import val_selection_score
+            selection_score = val_selection_score(net, testloader, device,
+                                                  tree_loss.stateSpace_unweighted.to(device))
+            print(f'[Epoch {epoch}] Validation L5 accuracy (selection score): {selection_score:.2f}%')
+        else:
+            selection_score = test_leaf_acc
+        if selection_score > max_val_acc:
+            max_val_acc = selection_score
             best_epoch = epoch
             
             net.cpu()
@@ -773,7 +788,11 @@ def test(net, testloader, tree_loss, device, dataset, trainset, trees,
                 label_smoothing=getattr(config, 'LABEL_SMOOTHING', 1.0)
             )
 
-            loss = config.TREE_LOSS_TARGET * tree_loss_val + hierarchical_ce_loss # + lamda_entropy * entropy_loss
+            loss = torch.zeros((), dtype=torch.float32, device=device)
+            if getattr(config, 'USE_TREE_LOSS', True):
+                loss = loss + config.TREE_LOSS_TARGET * tree_loss_val
+            if getattr(config, 'USE_CE_LOSS', True):
+                loss = loss + hierarchical_ce_loss # + lamda_entropy * entropy_loss
 
             test_loss += loss.item()
             test_tree_loss_sum += tree_loss_val.item()

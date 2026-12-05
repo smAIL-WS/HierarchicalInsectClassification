@@ -40,3 +40,35 @@ pipreqs_wrapper.py
 
 *.xlsx
 *.pdf
+
+# Manuscript drafts, review documents and other documents (not for the public repo)
+paper_docs/
+*.docx
+*.doc
+*.pptx
+*.odt
+
+# Diagnostic scripts that are not part of the paper
+/insect_hier_class/diag_weighting.py
+
+# Model weights and checkpoints
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.safetensors
+
+# Data files
+*.duckdb
+*.parquet
+*.npy
+*.npz
+*.h5
+*.tar.gz
+*.zip
+
+# AI assistant and editor settings
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.vscode/

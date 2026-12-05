@@ -218,6 +218,27 @@ SENTINEL_VALUE = -1
 
 HIER_CONF_THRESHOLD = 0.4
 
+# ------------------------------------------------------------------
+# Comparison models and ablation study (Section 3.3.4 of the paper).
+# The defaults reproduce the final hierarchical model (Section 3.3.3);
+# main.py / train_flat.py override them from the command line.
+# ------------------------------------------------------------------
+MODEL_TYPE = 'hierarchical'    # 'hierarchical' (HIFD2) | 'multihead' | 'flat'
+CLASS_WEIGHTING = 'effective'  # 'effective' (class-balanced weights, Cui et al. 2019) | 'none'
+USE_TREE_LOSS = True           # tree loss term
+USE_CE_LOSS = True             # cross-entropy term
+SELECT_ON_VAL = False          # False: final model (Section 3.3.3), trained on the combined training
+                               # and validation splits and evaluated on the test split.
+                               # True: comparison models and ablation (Section 3.3.4), trained on the
+                               # training split; after each epoch the L5 accuracy on the validation
+                               # split is computed and the checkpoint with the highest value is kept.
+RUN_TAG = ''                   # appended to checkpoint names to identify the variant
+CE_NORMALIZATION = 'per_sample'  # 'per_sample': hierarchical model (Section 3.2), level weights
+                                 # normalised per image over its labelled levels.
+                                 # 'per_level': multi-head model (Section 3.3.4), level-weighted
+                                 # cross-entropy in which each image is weighted by the class-balanced
+                                 # weight of its class.
+
 
 # ============================================================================
 # DATA AUGMENTATION

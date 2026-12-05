@@ -23,6 +23,7 @@ import sys
 
 import config
 from hierarchical_model import HIFD2, BackboneWrapper
+from baselines import MultiHeadClassifier
 from hierarchical_target_generation_utils import init_classifier_biases_from_counts
 from tree_loss import TreeLoss
 from insect_dataset_loader import InsectDataset, DynamicTransform, safe_collate
@@ -56,6 +57,23 @@ def arg_parse():
                        help='backbone model name')
     parser.add_argument('--use_pretrained', action='store_true', 
                        help='use custom pretrained weights for backbone')
+    # --- Comparison models and ablation study (Section 3.3.4); defaults = final model ---
+    parser.add_argument('--model_type', type=str, default=config.MODEL_TYPE,
+                       choices=['hierarchical', 'multihead'],
+                       help="'hierarchical' (HIFD2) or 'multihead' comparison model (one softmax classifier "
+                            "per level on the backbone features, level-weighted cross-entropy, no tree loss). "
+                            "The flat comparison model is trained with train_flat.py.")
+    parser.add_argument('--class_weighting', type=str, default=config.CLASS_WEIGHTING,
+                       choices=['effective', 'none'],
+                       help="class weights in both losses ('none': ablation without class weights)")
+    parser.add_argument('--no_tree_loss', action='store_true', help='ablation: remove the tree loss')
+    parser.add_argument('--no_ce_loss', action='store_true', help='ablation: remove the cross-entropy loss')
+    parser.add_argument('--select_on_val', action='store_true',
+                       help='comparison models and ablation: train on the training split and keep the checkpoint '
+                            'with the highest L5 validation accuracy. Default (final model): train on the '
+                            'combined training and validation splits.')
+    parser.add_argument('--run_tag', type=str, default=config.RUN_TAG,
+                       help='tag appended to checkpoint names (e.g. no_class_weights)')
     
     return parser.parse_args()
 
@@ -178,7 +196,21 @@ def main():
         torch.cuda.manual_seed_all(args.seed)
 
     # Print configuration
+    # Apply experiment switches before any loss/weights are built
+    config.MODEL_TYPE = args.model_type
+    config.CLASS_WEIGHTING = args.class_weighting
+    config.USE_TREE_LOSS = not args.no_tree_loss and args.model_type == 'hierarchical'
+    config.USE_CE_LOSS = not args.no_ce_loss
+    config.RUN_TAG = args.run_tag
+    config.SELECT_ON_VAL = args.select_on_val
+    config.CE_NORMALIZATION = 'per_level' if args.model_type == 'multihead' else 'per_sample'
+    if not (config.USE_TREE_LOSS or config.USE_CE_LOSS):
+        raise SystemExit('At least one loss term must be active.')
+
     config.print_config()
+    print(f"Experiment: model_type={config.MODEL_TYPE}, class_weighting={config.CLASS_WEIGHTING}, "
+          f"tree_loss={config.USE_TREE_LOSS}, ce_loss={config.USE_CE_LOSS}, ce_norm={config.CE_NORMALIZATION}, "
+          f"tag={config.RUN_TAG!r}")
     print(f"\nTraining Arguments:")
     print(f"  Epochs: {args.epoch}")
     print(f"  Batch size: {args.batch}")
@@ -197,12 +229,17 @@ def main():
     # Load datasets
     train_list = config.get_train_list_path()
     val_list = config.get_val_list_path()  # returns None or path depending on split
-    if val_list is not None and os.path.exists(val_list):
-        combined_train_lists = [train_list, val_list]
-    else:
+    if config.SELECT_ON_VAL:
+        # Comparison models and ablation (Section 3.3.4): validation split held out for checkpoint selection
         combined_train_lists = train_list
-
-    test_list = config.get_test_list_path()
+        test_list = val_list   # per-epoch evaluation and checkpoint selection on validation
+        print("Protocol: training split only; per-epoch evaluation and checkpoint selection on VALIDATION.")
+    else:
+        if val_list is not None and os.path.exists(val_list):
+            combined_train_lists = [train_list, val_list]
+        else:
+            combined_train_lists = train_list
+        test_list = config.get_test_list_path()
 
     # === DynamicTransform ===
     # Instantiate dynamic transform with schedule from config
@@ -254,11 +291,14 @@ def main():
     backbone, num_ftrs, feature_sizes = setup_backbone(args.backbone, args.use_pretrained)
     
     # Create model
-    net = HIFD2(
-        model=backbone,
-        backbone_name=args.backbone,
-        dataset=args.dataset
-    )
+    if args.model_type == 'hierarchical':
+        net = HIFD2(
+            model=backbone,
+            backbone_name=args.backbone,
+            dataset=args.dataset
+        )
+    else:
+        net = MultiHeadClassifier(model=backbone, backbone_name=args.backbone, dataset=args.dataset)
     net.to(device)
 
     # 1) Initialize classifier biases from class priors
@@ -282,24 +322,33 @@ def main():
     )
     
     # Setup optimizer
-    optimizer = optim.SGD([
-        {'params': net.classifier_pf4.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.classifier_pf3.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.classifier_pf2.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.classifier_pf1.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.classifier_leaf.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.fc_pf4.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.fc_pf3.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.fc_pf2.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.fc_pf1.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.fc_leaf_class.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.conv_block_pf4.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.conv_block_pf3.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.conv_block_pf2.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.conv_block_pf1.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.conv_block_leaf_class.parameters(), 'lr': config.LR_CLASSIFIER},
-        {'params': net.backbone.parameters(), 'lr': config.LR_BACKBONE}
-    ], momentum=config.MOMENTUM, weight_decay=config.WEIGHT_DECAY)
+    if args.model_type == 'hierarchical':
+        optimizer = optim.SGD([
+            {'params': net.classifier_pf4.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.classifier_pf3.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.classifier_pf2.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.classifier_pf1.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.classifier_leaf.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.fc_pf4.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.fc_pf3.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.fc_pf2.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.fc_pf1.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.fc_leaf_class.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.conv_block_pf4.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.conv_block_pf3.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.conv_block_pf2.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.conv_block_pf1.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.conv_block_leaf_class.parameters(), 'lr': config.LR_CLASSIFIER},
+            {'params': net.backbone.parameters(), 'lr': config.LR_BACKBONE}
+        ], momentum=config.MOMENTUM, weight_decay=config.WEIGHT_DECAY)
+    else:
+        # Same learning rates as the hierarchical model: heads at LR_CLASSIFIER, backbone at LR_BACKBONE
+        backbone_ids = {id(p) for p in net.backbone.parameters()}
+        head_params = [p for p in net.parameters() if id(p) not in backbone_ids]
+        optimizer = optim.SGD([
+            {'params': head_params, 'lr': config.LR_CLASSIFIER},
+            {'params': net.backbone.parameters(), 'lr': config.LR_BACKBONE}
+        ], momentum=config.MOMENTUM, weight_decay=config.WEIGHT_DECAY)
 
     # Calculate total training steps
     steps_per_epoch = len(trainloader)
@@ -308,7 +357,8 @@ def main():
     # OneCycle scheduler
     scheduler = OneCycleLR(
         optimizer,
-        max_lr=[
+        max_lr=[config.LR_CLASSIFIER * 2.5] * (len(optimizer.param_groups) - 1) + [config.LR_BACKBONE * 2.5]
+        if args.model_type != 'hierarchical' else [
             config.LR_CLASSIFIER * 2.5,  # Higher peak for classifiers (0.005)
             config.LR_CLASSIFIER * 2.5,
             config.LR_CLASSIFIER * 2.5,
@@ -343,6 +393,8 @@ def main():
     # Generate model save name
     now = datetime.now().strftime('%Y-%m-%d_%H-%M')
     save_name = f"{args.dataset}_{args.epoch}_{args.img_size}_bz{args.batch}_{args.backbone}_{args.lr_adjt}_{now}"
+    if args.run_tag:
+        save_name += f"_{args.run_tag}"
     
     # Train model
     train(
